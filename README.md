@@ -9,6 +9,7 @@ Real-time L2 order book viewer for Coinbase Prime built with [marimo](https://ma
 - `storage.py`: Swappable `OrderBookStore` protocol and thread-safe bounded `InMemoryOrderBookStore` for raw L2 messages and top-of-book snapshots preserving `Decimal` precision.
 - `ui.py`: Display formatting, HTML ladder rendering, marimo view composition, and the live snapshot push loop (`run_snapshot_loop`).
 - `app.py`: Thin marimo notebook wiring controls, the order book stream, and `ui.py`.
+- `cli.py`: Minimal terminal client to stream the live order book without marimo.
 
 ## Requirements
 
@@ -34,6 +35,8 @@ cp example.env .env
 
 ## Run
 
+### Marimo web UI
+
 ```bash
 uv run marimo run app.py
 ```
@@ -44,11 +47,19 @@ Or open in notebook edit mode:
 uv run marimo edit app.py
 ```
 
-### Controls
+Controls:
 
 - **Product**: Searchable dropdown of spot pairs loaded from the Coinbase Prime REST API.
 - **Agg level**: Price bucket slider with manual numeric input, scaled per product.
 - **Rows**: Ladder row count (`10` to `100`).
+
+### Terminal CLI (without marimo)
+
+```bash
+uv run python cli.py
+uv run python cli.py --product BTC-USD --agg 1 --rows 20
+uv run python cli.py --once
+```
 
 ## Development
 
