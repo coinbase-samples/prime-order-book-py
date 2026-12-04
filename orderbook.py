@@ -66,25 +66,6 @@ class OrderBookSnapshot:
     queue_depth: int = 0
 
 
-def decimals_for(step: float | str | Decimal) -> int:
-    exp = Decimal(str(step)).normalize().as_tuple().exponent
-    return max(0, -exp) if isinstance(exp, int) else 2
-
-
-def compute_display_precision(
-    tick: str | float | Decimal | None,
-    agg_level: float | str | Decimal,
-) -> tuple[int, int]:
-    """Return ``(top_of_book_decimals, ladder_decimals)`` for display formatting."""
-    ladder_dp = decimals_for(agg_level)
-    top_dp = max(decimals_for(tick or agg_level), ladder_dp)
-    return top_dp, ladder_dp
-
-
-def format_price(val: Decimal | float | None, decimals: int) -> str:
-    return "—" if val is None else f"{float(val):,.{decimals}f}"
-
-
 def compute_agg_level_config(
     product_id: str,
     price_increment: str | float | Decimal | None = None,

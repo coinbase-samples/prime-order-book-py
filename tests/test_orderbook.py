@@ -20,13 +20,7 @@ from decimal import Decimal
 
 import pytest
 
-from orderbook import (
-    OrderBookProcessor,
-    OrderBookStream,
-    compute_agg_level_config,
-    compute_display_precision,
-    format_price,
-)
+from orderbook import OrderBookProcessor, OrderBookStream, compute_agg_level_config
 from prime_client import PrimeConfig
 from storage import InMemoryOrderBookStore
 
@@ -82,18 +76,13 @@ def test_aggregate_and_row_count() -> None:
         book.create_df(agg_level=0)
 
 
-def test_dynamic_agg_level_and_display_helpers() -> None:
+def test_dynamic_agg_level_scales_by_pair() -> None:
     btc = compute_agg_level_config("BTC-USD", "0.01")
     eth = compute_agg_level_config("ETH-USD", "0.01")
     doge = compute_agg_level_config("DOGE-USD", "0.0001")
     assert btc.max_val > eth.max_val > doge.max_val
     assert btc.min_val <= btc.default <= btc.max_val
     assert doge.min_val <= doge.default <= doge.max_val
-
-    assert compute_display_precision("0.01", 0.1) == (2, 1)
-    assert compute_display_precision("0.0001", 0.001) == (4, 3)
-    assert format_price(None, 2) == "—"
-    assert format_price(Decimal("2500.5"), 2) == "2,500.50"
 
 
 def test_stream_ingests_and_wakes_waiter() -> None:
