@@ -20,6 +20,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import logging
 import os
 import threading
 import time
@@ -34,6 +35,8 @@ from prime_sdk.credentials import Credentials
 from prime_sdk.services.portfolios import ListPortfoliosRequest
 from prime_sdk.services.products import ListProductsRequest
 from prime_sdk.utils import PaginationParams
+
+logger = logging.getLogger(__name__)
 
 WS_URI = "wss://ws-feed.prime.coinbase.com"
 L2_CHANNEL = "l2_data"
@@ -166,28 +169,41 @@ class PrimeFeedClient:
         on_message: Callable[[str, dict[str, Any]], None],
         on_status: Callable[[str, str, str | None], None],
         uri: str = WS_URI,
+        open_timeout: float = 10.0,
     ) -> None:
         self._config = config
         self._on_message = on_message
         self._on_status = on_status
         self._uri = uri
+        self._open_timeout = open_timeout
 
         self._lock = threading.Lock()
         self._product_id = DEFAULT_PRODUCT_ID
         self._stop_event = threading.Event()
+        self._stopped = False
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._switch_event: asyncio.Event | None = None
+        self._stream_task: asyncio.Task[None] | None = None
         self._active_ws: Any = None
+
+    @property
+    def stopped(self) -> bool:
+        with self._lock:
+            return self._stopped
 
     def set_product(self, product_id: str) -> None:
         if self._config is None:
             with self._lock:
+                if self._stopped:
+                    return
                 self._product_id = product_id
-            self._on_status(product_id, "error", "Missing .env credentials.")
+            self._emit_status(product_id, "error", "Missing .env credentials.")
             return
 
         with self._lock:
+            if self._stopped:
+                return
             if product_id == self._product_id and self._thread and self._thread.is_alive():
                 return
             self._product_id = product_id
@@ -198,20 +214,36 @@ class PrimeFeedClient:
                 self._thread = threading.Thread(target=self._run, daemon=True)
                 self._thread.start()
 
-        self._on_status(product_id, "connecting", None)
-        if not need_start and loop and loop.is_running():
-            loop.call_soon_threadsafe(self._resubscribe, switch_event)
+        self._emit_status(product_id, "connecting", None)
+        if not need_start and loop is not None:
+            self._schedule_on_loop(loop, self._resubscribe, switch_event)
 
-    def stop(self) -> None:
-        self._stop_event.set()
+    def stop(self, *, timeout: float = 2.0) -> None:
         with self._lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            self._stop_event.set()
             product_id = self._product_id
-            loop, switch_event = self._loop, self._switch_event
-        self._on_status(product_id, "disconnected", None)
-        if loop and loop.is_running():
-            loop.call_soon_threadsafe(self._resubscribe, switch_event)
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2.0)
+            loop = self._loop
+            switch_event = self._switch_event
+            thread = self._thread
+
+        if loop is not None:
+            self._schedule_on_loop(loop, self._shutdown_loop, switch_event)
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        self._emit_status(product_id, "disconnected", None, allow_after_stop=True)
+
+    @staticmethod
+    def _schedule_on_loop(
+        loop: asyncio.AbstractEventLoop,
+        callback: Callable[..., None],
+        *args: Any,
+    ) -> None:
+        with contextlib.suppress(RuntimeError):
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(callback, *args)
 
     def _resubscribe(self, switch_event: asyncio.Event | None) -> None:
         if switch_event is not None:
@@ -219,21 +251,60 @@ class PrimeFeedClient:
         if self._active_ws is not None:
             asyncio.create_task(self._close_ws(self._active_ws))
 
+    def _shutdown_loop(self, switch_event: asyncio.Event | None) -> None:
+        if switch_event is not None:
+            switch_event.set()
+        if self._active_ws is not None:
+            asyncio.create_task(self._close_ws(self._active_ws))
+        with self._lock:
+            task = self._stream_task
+        if task is not None and not task.done():
+            task.cancel()
+
     @staticmethod
     async def _close_ws(ws: Any) -> None:
         with contextlib.suppress(Exception):
             await ws.close()
+
+    def _emit_status(
+        self,
+        product_id: str,
+        status: str,
+        error: str | None,
+        *,
+        allow_after_stop: bool = False,
+    ) -> None:
+        if not allow_after_stop and self._stop_event.is_set():
+            return
+        self._on_status(product_id, status, error)
 
     def _run(self) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         switch_event = asyncio.Event()
         with self._lock:
+            if self._stop_event.is_set():
+                loop.close()
+                return
             self._loop = loop
             self._switch_event = switch_event
+            task = loop.create_task(self._stream_loop(switch_event))
+            self._stream_task = task
         try:
-            loop.run_until_complete(self._stream_loop(switch_event))
+            with contextlib.suppress(asyncio.CancelledError):
+                loop.run_until_complete(task)
         finally:
+            pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+            for t in pending:
+                t.cancel()
+            if pending:
+                with contextlib.suppress(Exception):
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            with self._lock:
+                self._loop = None
+                self._switch_event = None
+                self._stream_task = None
+                self._active_ws = None
             loop.close()
 
     async def _stream_loop(self, switch_event: asyncio.Event) -> None:
@@ -243,11 +314,17 @@ class PrimeFeedClient:
             switch_event.clear()
             with self._lock:
                 product_id = self._product_id
-            self._on_status(product_id, "connecting", None)
+            self._emit_status(product_id, "connecting", None)
             try:
                 async with websockets.connect(
-                    self._uri, ping_interval=20, ping_timeout=20, max_size=None
+                    self._uri,
+                    open_timeout=self._open_timeout,
+                    ping_interval=20,
+                    ping_timeout=20,
+                    max_size=None,
                 ) as ws:
+                    if self._stop_event.is_set():
+                        break
                     self._active_ws = ws
                     await ws.send(create_subscribe_message(self._config, product_id))
                     backoff = 1.0
@@ -256,9 +333,11 @@ class PrimeFeedClient:
                             break
                         text = raw.decode() if isinstance(raw, bytes) else raw
                         self._dispatch(text, product_id)
+            except asyncio.CancelledError:
+                break
             except Exception as exc:
                 if not self._stop_event.is_set() and not switch_event.is_set():
-                    self._on_status(product_id, "error", str(exc))
+                    self._emit_status(product_id, "error", str(exc))
             finally:
                 self._active_ws = None
 
@@ -269,9 +348,21 @@ class PrimeFeedClient:
             backoff = min(backoff * 2.0, 15.0)
 
     def _dispatch(self, raw: str, product_id: str) -> None:
-        parsed = json.loads(raw)
-        if parsed.get("type") == "error":
-            self._on_status(product_id, "error", parsed.get("message") or str(parsed))
+        if self._stop_event.is_set():
             return
-        if parsed.get("channel") == L2_CHANNEL and parsed.get("events"):
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            logger.warning("Ignoring malformed WebSocket payload for %s", product_id)
+            return
+        if not isinstance(parsed, dict):
+            return
+        if parsed.get("type") == "error":
+            self._emit_status(product_id, "error", parsed.get("message") or str(parsed))
+            return
+        if (
+            parsed.get("channel") == L2_CHANNEL
+            and parsed.get("events")
+            and not self._stop_event.is_set()
+        ):
             self._on_message(product_id, parsed)

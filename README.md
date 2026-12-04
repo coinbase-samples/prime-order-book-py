@@ -4,8 +4,9 @@ Real-time L2 order book viewer for Coinbase Prime built with [marimo](https://ma
 
 ## Structure
 
-- `prime_client.py`: Coinbase Prime credential loading, REST spot product discovery (`prime-sdk-py`), WebSocket HMAC signing, and the `l2_data` feed client.
-- `orderbook.py`: In-memory L2 order book ingestion (`OrderBookStream`), book maintenance (`OrderBookProcessor`), price-bucket aggregation, and top-of-book calculations.
+- `prime_client.py`: Coinbase Prime credential loading, REST spot product discovery (`prime-sdk-py`), WebSocket HMAC signing, and the `l2_data` feed client (`PrimeFeedClient`).
+- `orderbook.py`: In-memory L2 order book ingestion (`OrderBookStream` with bounded non-blocking queue and drop counting), book maintenance (`OrderBookProcessor`), price-bucket aggregation, and display-precision helpers.
+- `storage.py`: Swappable `OrderBookStore` protocol and thread-safe bounded `InMemoryOrderBookStore` for raw L2 messages and top-of-book snapshots preserving `Decimal` precision.
 - `app.py`: Interactive marimo UI displaying controls, top-of-book stats, and the live ask/bid ladder.
 
 ## Requirements

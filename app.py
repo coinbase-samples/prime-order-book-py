@@ -23,11 +23,15 @@ def _():
     import atexit
     import html
     import time
-    from decimal import Decimal
 
     import marimo as mo
 
-    from orderbook import OrderBookStream, compute_agg_level_config
+    from orderbook import (
+        OrderBookStream,
+        compute_agg_level_config,
+        compute_display_precision,
+        format_price,
+    )
     from prime_client import DEFAULT_PRODUCT_ID, fetch_products, load_prime_config
 
     config = load_prime_config()
@@ -51,8 +55,9 @@ def _():
         label="Rows",
     )
     return (
-        Decimal,
         compute_agg_level_config,
+        compute_display_precision,
+        format_price,
         html,
         mo,
         product_select,
@@ -108,9 +113,10 @@ def _(agg_level_slider, mo, product_select, products, products_error, row_count_
 
 @app.cell
 def _(
-    Decimal,
     agg_cfg,
     agg_level_slider,
+    compute_display_precision,
+    format_price,
     html,
     mo,
     product_id,
@@ -122,30 +128,21 @@ def _(
     raw_agg = agg_level_slider.value
     agg_level = float(raw_agg) if raw_agg and float(raw_agg) > 0 else agg_cfg.default
     row_count = int(row_count_slider.value)
+    top_dp, ladder_dp = compute_display_precision(tick, agg_level)
 
-    def decimals_for(step: float | str | Decimal) -> int:
-        exp = Decimal(str(step)).normalize().as_tuple().exponent
-        return max(0, -exp) if isinstance(exp, int) else 2
-
-    top_dp = max(decimals_for(tick or agg_level), decimals_for(agg_level))
-    ladder_dp = decimals_for(agg_level)
-
-    def fmt_px(val: Decimal | float | None, dp: int) -> str:
-        return "—" if val is None else f"{float(val):,.{dp}f}"
-
-    def render_table(snap) -> str:
+    def _render_table(snap, html_mod, fmt_px, top_dec: int, ladder_dec: int) -> str:
         asks = snap.df[snap.df["side"] == "ask"]
         bids = snap.df[snap.df["side"] == "bid"]
         s = snap.summary
         mid_row = (
-            f"Mid {fmt_px(s.mid_price, top_dp)} · Spread {fmt_px(s.spread, top_dp)}"
+            f"Mid {fmt_px(s.mid_price, top_dec)} · Spread {fmt_px(s.spread, top_dec)}"
             + (f" ({s.spread_bps:+.2f} bps)" if s.spread_bps is not None else "")
             if s.mid_price is not None
             else "Waiting for top-of-book data"
         )
 
         def tr(side_cls: str, label: str, row) -> str:
-            px = html.escape(fmt_px(row["px"], ladder_dp))
+            px = html_mod.escape(fmt_px(row["px"], ladder_dec))
             qty = f"{row['qty']:,.4f}"
             tot = f"{row['total']:,.4f}"
             return (
@@ -157,7 +154,7 @@ def _(
 
         rows = (
             [tr("ask", "ASK", r) for _, r in asks.iterrows()]
-            + [f"<tr class='mid'><td colspan='4'>{html.escape(mid_row)}</td></tr>"]
+            + [f"<tr class='mid'><td colspan='4'>{html_mod.escape(mid_row)}</td></tr>"]
             + [tr("bid", "BID", r) for _, r in bids.iterrows()]
         )
         return f"""
@@ -181,19 +178,29 @@ def _(
         </table>
         """
 
-    def build_view(snap):
+    def _build_view(
+        snap,
+        marimo_mod,
+        html_mod,
+        fmt_px,
+        table_fn,
+        pid: str,
+        agg: float,
+        top_dec: int,
+        ladder_dec: int,
+    ):
         s = snap.summary
         updated = snap.last_updated.strftime("%H:%M:%S UTC") if snap.last_updated else "—"
-        stats = mo.hstack(
+        stats = marimo_mod.hstack(
             [
-                mo.stat(
-                    label=f"{product_id} Mid", value=fmt_px(s.mid_price, top_dp), bordered=True
+                marimo_mod.stat(
+                    label=f"{pid} Mid", value=fmt_px(s.mid_price, top_dec), bordered=True
                 ),
-                mo.stat(label="Best Bid", value=fmt_px(s.best_bid, top_dp), bordered=True),
-                mo.stat(label="Best Ask", value=fmt_px(s.best_ask, top_dp), bordered=True),
-                mo.stat(
+                marimo_mod.stat(label="Best Bid", value=fmt_px(s.best_bid, top_dec), bordered=True),
+                marimo_mod.stat(label="Best Ask", value=fmt_px(s.best_ask, top_dec), bordered=True),
+                marimo_mod.stat(
                     label="Spread",
-                    value=fmt_px(s.spread, top_dp),
+                    value=fmt_px(s.spread, top_dec),
                     caption=f"{s.spread_bps:+.2f} bps" if s.spread_bps is not None else "—",
                     bordered=True,
                 ),
@@ -201,28 +208,50 @@ def _(
             widths="equal",
             gap=0.75,
         )
-        status = mo.md(
+        status = marimo_mod.md(
             f"**Status:** `{snap.status}` · **Updated:** `{updated}` · "
-            f"**Updates:** `{snap.update_count:,}` · **Agg:** `{agg_level:g}`"
+            f"**Updates:** `{snap.update_count:,}` · **Agg:** `{agg:g}`"
         )
         if snap.error:
-            body = mo.callout(mo.md(f"**Stream error:** {snap.error}"), kind="danger")
+            body = marimo_mod.callout(
+                marimo_mod.md(f"**Stream error:** {snap.error}"), kind="danger"
+            )
         elif snap.df.empty:
-            body = mo.callout(mo.md(f"Waiting for L2 snapshot for **{product_id}**…"), kind="info")
+            body = marimo_mod.callout(
+                marimo_mod.md(f"Waiting for L2 snapshot for **{pid}**…"), kind="info"
+            )
         else:
-            body = mo.Html(render_table(snap))
-        return mo.vstack([stats, status, body], gap=0.75)
+            body = marimo_mod.Html(table_fn(snap, html_mod, fmt_px, top_dec, ladder_dec))
+        return marimo_mod.vstack([stats, status, body], gap=0.75)
 
     initial_snap = stream.snapshot(agg_level, row_count)
-    mo.output.replace(build_view(initial_snap))
+    mo.output.replace(
+        _build_view(
+            initial_snap,
+            mo,
+            html,
+            format_price,
+            _render_table,
+            product_id,
+            agg_level,
+            top_dp,
+            ladder_dp,
+        )
+    )
 
     def _push_updates(
         book_stream,
         start_version: int,
+        pid: str,
         agg: float,
         rows: int,
-        render_view,
+        top_dec: int,
+        ladder_dec: int,
+        view_fn,
+        table_fn,
         marimo_mod,
+        html_mod,
+        fmt_px,
         time_mod,
     ) -> None:
         thread = marimo_mod.current_thread()
@@ -235,7 +264,19 @@ def _(
                 continue
             version = next_version
             try:
-                marimo_mod.output.replace(render_view(book_stream.snapshot(agg, rows)))
+                snap = book_stream.snapshot(agg, rows)
+                view = view_fn(
+                    snap,
+                    marimo_mod,
+                    html_mod,
+                    fmt_px,
+                    table_fn,
+                    pid,
+                    agg,
+                    top_dec,
+                    ladder_dec,
+                )
+                marimo_mod.output.replace(view)
             except (NameError, RuntimeError):
                 break
             time_mod.sleep(0.1)
@@ -243,7 +284,21 @@ def _(
     if mo.running_in_notebook():
         mo.Thread(
             target=_push_updates,
-            args=(stream, initial_snap.version, agg_level, row_count, build_view, mo, time),
+            args=(
+                stream,
+                initial_snap.version,
+                product_id,
+                agg_level,
+                row_count,
+                top_dp,
+                ladder_dp,
+                _build_view,
+                _render_table,
+                mo,
+                html,
+                format_price,
+                time,
+            ),
             daemon=True,
         ).start()
     return
