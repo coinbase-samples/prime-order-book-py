@@ -1,0 +1,35 @@
+[project]
+name = "prime-order-book-py"
+version = "0.2.0"
+description = "Real-time Coinbase Prime L2 order book viewer built with marimo"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "marimo>=0.10.0",
+    "pandas>=2.2.0",
+    "prime-sdk-py>=0.1.0",
+    "python-dotenv>=1.0.0",
+    "websockets>=14.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.8.0",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[[tool.uv.index]]
+url = "https://pypi.org/simple"
+default = true
